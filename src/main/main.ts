@@ -8,8 +8,8 @@ import { Agent, AgentEvent, UserInput } from "./agent";
 import { startVoice, stopVoice, transcribeWithProvider } from "./voice";
 import { docsDir, docsDirReady, exportsFolder, keepDataCopy, projectFolder, resolveDataFile, setDocsDir, writeProjectManifest } from "./docsdir";
 import { allRequiredGranted, listPermissions, openPermissionSettings, requestPermission, revokeConsent, type PermId } from "./permissions";
-import { ProjectManager, PARTITION, TABLEAU_HOME } from "./projects";
-import { appendChat, loadChat, flushAll, saveAgentHistory, loadAgentHistory, appendRecipe, loadRecipe, saveThumb, thumbDataUrl, clearChat } from "./projectdata";
+import { ProjectManager, PARTITION, TABLEAU_HOME, closingPages } from "./projects";
+import { appendChat, loadChat, flushAll, saveAgentHistory, loadAgentHistory, appendRecipe, loadRecipe, saveThumb, thumbDataUrl, clearChat, loadResume, saveResume, appendRunLog } from "./projectdata";
 import { appMenuTemplate } from "./platform";
 import { scanOldCopies, trashOldCopies } from "./oldcopies";
 import { askJSON } from "./oneshot";
@@ -211,6 +211,8 @@ function createWindow() {
   };
   // 你在右侧点了“退出”：记为主动退出，不再提示过期
   tableauSession.webRequest.onBeforeRequest({ urls: ["https://*.tableau.com/*"] }, (details, cb) => {
+    // 关闭中的页面发出的请求（结束会话、上报）全部拦下，保住还没保存的草稿
+    if (details.webContentsId && closingPages.has(details.webContentsId)) return cb({ cancel: true });
     if (/\/(logout|signout|sign-out|log-out)\b/i.test(details.url) && details.resourceType === "mainFrame") {
       auth = { signedIn: false, at: Date.now() };
       saveAuth();
@@ -255,9 +257,9 @@ function createWindow() {
   win.on("closed", () => agent?.stop());
   // 关窗口/退出前：有做过改动但还没保存的项目，先让界面问一下（保存 / 不保存直接退出 / 取消）
   win.on("close", (e) => {
-    if (quitConfirmed) return;
+    if (quitConfirmed) return projects.markAllClosing();
     const unsaved = projects.state().library.filter((p) => p.steps > p.savedSteps);
-    if (!unsaved.length) return;
+    if (!unsaved.length) return projects.markAllClosing();
     e.preventDefault();
     send("app:unsaved", unsaved.map((p) => ({ id: p.id, name: p.name, published: !!p.publishedUrl })));
   });
@@ -366,6 +368,29 @@ async function sendToAgent(payload: UserInput, opts: { save?: boolean; display?:
     const info = projects.info(projectId);
     if (info && docsDirReady()) keepDataCopy(projectId, info.name, file);
   };
+  tools.resetRunStats();
+  // 续跑：上次运行记下了进度、或者是因为预算/卡住暂停的，把进度交给模型，先核对再接着做
+  const resume = loadResume(projectId);
+  // 只有用户确实在说“继续”时才带上；说的是别的事就按新需求处理
+  const wantsResume = /^\s*(请)?(继续|接着|go on|continue|resume|keep going)/i.test(payload.text ?? "");
+  if (resume && wantsResume && (resume.pausedReason || resume.todo.length) && !opts.save) {
+    const note =
+      "\n\n【续跑】上次运行" +
+      (resume.pausedReason === "total" ? "用完了步数预算" : resume.pausedReason === "stall" ? "因为一段时间没有进展暂停了" : resume.pausedReason === "error" ? "因为网络或服务出错中断了" : "记下了进度") +
+      `。已完成：${resume.done.join("；") || "（无）"}。待办：${resume.todo.join("；") || "（无）"}。上次卡点：${resume.blocker || "（无）"}。\n` +
+      "先用 tableau_state 确认还是同一个工作簿、看清当前页面，复用已经做好的工作表，不要重做；从待办的第一项开始。如果还是卡在同一个地方，换一种做法；换了也不行就停下来说明。";
+    payload = { ...payload, text: (payload.text ?? "") + note };
+  }
+  const runStart = Date.now();
+  let lastCheckpoint = (wantsResume && resume) || { done: [], todo: [], blocker: "", pausedReason: "", at: 0 };
+  let pausedReason = "";
+  tools.onCheckpoint = (c) => {
+    lastCheckpoint = { ...c, pausedReason: "", at: Date.now() };
+    saveResume(projectId, lastCheckpoint);
+  };
+  a.onPaused = (reason) => {
+    pausedReason = reason;
+  };
   tools.saveApproved = !!opts.save;
   const cur0 = projects.info(projectId);
   tools.saveTarget = opts.save && cur0 ? { name: cur0.name, overwrite: !!cur0.publishedUrl } : null;
@@ -377,6 +402,26 @@ async function sendToAgent(payload: UserInput, opts: { save?: boolean; display?:
   };
   projects.setRunning(projectId);
   void a.run(payload).finally(async () => {
+    // 记下这次运行怎么结束的：正常完成就清掉续跑记录；暂停则保留进度，下次“继续”接着做
+    if (pausedReason) saveResume(projectId, { ...lastCheckpoint, pausedReason, at: Date.now() });
+    else saveResume(projectId, null);
+    const st = tools.stats;
+    appendRunLog(projectId, {
+      at: new Date(runStart).toISOString(),
+      seconds: Math.round((Date.now() - runStart) / 1000),
+      paused: pausedReason,
+      steps: st.steps,
+      modelCalls: st.modelCalls,
+      modelSeconds: Math.round(st.modelMs / 1000),
+      toolSeconds: Math.round(st.toolMs / 1000),
+      waitSeconds: Math.round(st.waitMs / 1000),
+      repeats: st.repeats,
+      noEffect: st.noEffect,
+      tokensIn: st.tokensIn,
+      tokensOut: st.tokensOut,
+      cacheHit: st.cacheHit,
+      byTool: st.byTool,
+    });
     tools.saveApproved = false;
     projects.setRunning("");
     saveAgentHistory(projectId, a.exportHistory());
@@ -898,7 +943,11 @@ function startDebugServer() {
           } else if (name === "__nav") {
             await b.wc.loadURL(input.url);
             out = "ok";
-          } else out = await tools.execute(name, input ?? {}, { debugDir: process.env.TABLEAU_AI_DEBUG_DIR });
+          } else {
+            // 调试直接调用工具时，清掉上一次运行留下的“已停止”标记
+            if (!agent?.running) tools.stopped = false;
+            out = await tools.execute(name, input ?? {}, { debugDir: process.env.TABLEAU_AI_DEBUG_DIR });
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify(out, null, 1));
         } catch (e) {

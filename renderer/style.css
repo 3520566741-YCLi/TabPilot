@@ -960,3 +960,7 @@ body.in-home.no-tabs .home { inset: 0; }
 .lpbtn span { font-size: 12.5px; color: var(--ink-3); }
 .lpbtn:hover, .lpbtn:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 3px var(--glow); outline: none; }
 @media (max-width: 560px) { .langpick { grid-template-columns: 1fr; } }
+
+/* 运行统计和暂停提示 */
+.runstats { font-size: 11px; opacity: .55; margin: 2px 0 8px; }
+.msg.paused { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }

@@ -406,6 +406,31 @@ function handleAgentEvent(ev) {
       currentSteps = null;
       add(el("div", "msg error", ev.text));
       break;
+    case "paused": {
+      // 步数预算用完或连续没进展：说明情况，给一个“继续”按钮（进度已经存好）
+      currentSteps = null;
+      const box = el("div", "msg note paused");
+      box.append(el("div", "", ev.text));
+      if (!replaying) {
+        const b = el("button", "btn primary", en() ? "Continue" : "继续");
+        b.type = "button";
+        b.onclick = () => {
+          b.disabled = true;
+          send(en() ? "Continue" : "继续");
+        };
+        box.append(b);
+      }
+      add(box);
+      break;
+    }
+    case "stats": {
+      // 这次运行花了多久、做了几步、调用了几次模型、有几次重复
+      const t = en()
+        ? `${ev.seconds}s · ${ev.steps} actions · ${ev.modelCalls} model calls (${ev.modelSeconds}s) · waiting ${ev.waitSeconds}s` + (ev.repeats ? ` · ${ev.repeats} repeats blocked` : "")
+        : `用时 ${ev.seconds} 秒 · 操作 ${ev.steps} 步 · 调用模型 ${ev.modelCalls} 次（${ev.modelSeconds} 秒）· 等待 ${ev.waitSeconds} 秒` + (ev.repeats ? ` · 拦下重复 ${ev.repeats} 次` : "");
+      if (ev.steps || ev.modelCalls) add(el("div", "runstats", t));
+      break;
+    }
     case "done":
       renderUsage();
       currentAi = currentThinking = currentSteps = null;

@@ -10,6 +10,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-11-30
+
+### 新增 / Added
+
+- 做到一半可以接着做：步数分段计算，用完或连续没进展会暂停并记下进度，点“继续”从记录的地方接着做。
+  Pick up where it left off: work is budgeted in segments; when the budget runs out or progress stalls, it pauses and records progress, and "Continue" resumes from there.
+- 仪表板：会读出每个图块的位置和大小，检查超出画布、互相遮挡、显示不全，并可按图块名字调整位置和大小。
+  Dashboards: reads each tile's position and size, checks for tiles that run off the canvas, overlap or get cut off, and can place a tile by name.
+- 每次运行结束显示用时、操作步数和模型调用次数。
+  Each run ends with a summary of time, actions and model calls.
+
+### 改进 / Changed
+
+- 更少重复：每次点击、拖动、输入都会核对页面有没有真的变化，同一个无效动作不会反复做。
+  Fewer repeats: every click, drag and keystroke is checked against what actually changed, and an action that has no effect is not repeated over and over.
+- 省用量：不再每步截图，压缩较早的截图和长结果。
+  Lower usage: no screenshot at every step, and older screenshots and long results are compacted.
+- 模型请求断网会自动重试两次；适配 Tableau 网页新的页面结构；登录过期或数据断开时会停下来说明。
+  Network drops are retried twice; works with Tableau's updated page structure; stops and explains when the sign-in expires or the data connection breaks.
+
+### 修复 / Fixed
+
+- 新建工作表没成功时明确报错，不会把字段放进旧工作表；会丢草稿的刷新、关闭类按键一律不按。
+  A failed "new worksheet" is reported instead of placing fields on the old sheet; reload and close shortcuts that could lose a draft are never pressed.
+- 安全：检查导出图片时，只能打开 TabPilot 的导出文件夹和项目文件夹里的图片。
+  Security: image checks can only open files in TabPilot's export and project folders.
+
 ## [0.2.1] - 2026-11-06
 
 ### 新增 / Added
@@ -95,7 +122,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Mac（Apple 芯片、英特尔）和 Windows（x64、Arm64）安装包。
   Installers for Mac (Apple silicon, Intel) and Windows (x64, Arm64).
 
-[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.1...v0.3.3
 [0.2.1]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/3520566741-YCLi/TabPilot/releases/tag/v0.1.0

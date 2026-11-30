@@ -171,11 +171,18 @@ export function setApiKey(provider: KeyId, key: string) {
   save(s);
 }
 
+export function mockLLM(): string {
+  const u = process.env.TABPILOT_MOCK_LLM ?? "";
+  return !app.isPackaged && /^http:\/\/127\.0\.0\.1:\d+$/.test(u) ? u : "";
+}
+
 // 解密结果只在内存里缓存，避免每次调用都去读钥匙串（每次读都可能触发系统授权框）
 const keyCache = new Map<string, string>();
 
 export function getApiKey(provider: KeyId): string | null {
   // 开发自测时设置 TABLEAU_AI_NO_KEYS=1，避免未签名的开发版去读钥匙串而弹授权框
+  // 执行器测试：TABPILOT_MOCK_LLM 指向本机的假模型服务时，不读钥匙串（只认本机地址，且打包版不生效）
+  if (mockLLM()) return "mock";
   if (process.env.TABLEAU_AI_NO_KEYS) return null;
   const v = load().keys[provider];
   if (!v || !v.startsWith("enc:")) return null;

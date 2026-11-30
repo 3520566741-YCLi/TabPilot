@@ -64,8 +64,10 @@ const STATE_SCRIPT = `(() => {
       menu: R(p.querySelector('.tabAuthPillMenuBtn')),
     };
   }) : [];
-  const shelf = (id, contentId) => { const el = document.getElementById(id) || document.getElementById(contentId); return { rect: el && vis(el) ? R(el) : null, pills: pills(el) }; };
-  const editor = !!document.getElementById('shelf-columns') && vis(document.getElementById('shelf-columns'));
+  // Tableau 新版给功能区 id 加了后缀（shelf-columns-1、-2…，每张工作表一个）：找当前可见的那个
+  const byId = (id) => { const ex = document.getElementById(id); if (ex && vis(ex)) return ex; const re = new RegExp('^' + id + '(-\\\\d+)?$'); return [...document.querySelectorAll('[id^="' + id + '"]')].find((e) => re.test(e.id) && vis(e)) || ex; };
+  const shelf = (id, contentId) => { const el = byId(id) || byId(contentId); return { rect: el && vis(el) ? R(el) : null, pills: pills(el) }; };
+  const editor = !!byId('shelf-columns') && vis(byId('shelf-columns'));
   const sheets = [...document.querySelectorAll('[role=tab]')].filter(t => vis(t) && t.closest('[role=tablist]') && R(t).y > innerHeight - 80).map(t => ({ name: (t.getAttribute('aria-label') || t.textContent || '').trim(), selected: t.getAttribute('aria-selected') === 'true', rect: R(t) }));
   const encodingButtons = [...document.querySelectorAll('[aria-label$="编码卡"],[aria-label$="Encoding Card"],[aria-label$="encoding card"]')].filter(vis).map(b => ({ name: b.getAttribute('aria-label').replace(/\\s*(编码卡|Encoding Card|encoding card)$/, ''), rect: R(b), disabled: b.getAttribute('aria-disabled') === 'true' || !!b.disabled }));
   const mt = document.querySelector('[data-tb-test-id=marksCardTabEncodingPrimitivesDropdown]') || [...document.querySelectorAll('button[aria-label]')].find(b => /^(标记类型|Mark Type)$/.test(b.getAttribute('aria-label')));
@@ -106,6 +108,63 @@ const center = (r: Rect) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
 
 function pillText(p: Pill) {
   return `${p.label}${p.measure ? "（度量" : "（维度"}${p.continuous ? "·连续）" : "·离散）"}`;
+}
+
+export interface DashZone {
+  id: string;
+  kind: string;
+  name: string;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
+  selected: boolean;
+  floating: boolean;
+  broken: boolean;
+}
+interface DashRaw {
+  root: { w: number; h: number };
+  zones: DashZone[];
+  geo: { x: number; y: number; value: string; disabled: boolean }[];
+}
+
+export interface PageSig {
+  url: string;
+  dialogs: string[];
+  inputs: string[];
+  zones: string[];
+  focus: string;
+  textHash: number;
+  sheet: string;
+}
+
+// 两次快照的差别，写成给模型看的一句话；没有任何变化时返回 null
+export function describeSigChange(a: PageSig | null, b: PageSig | null): { changed: boolean; text: string } {
+  if (!a || !b) return { changed: true, text: "" };
+  const parts: string[] = [];
+  if (a.url !== b.url) parts.push("页面地址变了");
+  if (a.sheet !== b.sheet) parts.push(`当前标签变成「${b.sheet}」`);
+  const opened = b.dialogs.filter((d) => !a.dialogs.includes(d));
+  const closed = a.dialogs.filter((d) => !b.dialogs.includes(d));
+  if (opened.length) parts.push(`打开了弹窗：${opened.join("、")}`);
+  if (closed.length) parts.push(`关闭了弹窗：${closed.join("、")}`);
+  if (!opened.length && !closed.length && b.dialogs.length) parts.push(`弹窗仍然开着：${b.dialogs.join("、")}`);
+  const changedInputs = b.inputs.filter((x) => !a.inputs.includes(x));
+  if (changedInputs.length) parts.push(`输入框的值变了：${changedInputs.slice(0, 4).join("；")}`);
+  const za = a.zones.join("|");
+  const zb = b.zones.join("|");
+  const zonesChanged = za !== zb;
+  if (zonesChanged) parts.push(`画布上的图块位置或大小变了（${b.zones.length} 个图块）`);
+  const textChanged = a.textHash !== b.textHash;
+  if (textChanged && !parts.length) parts.push("页面文字有变化");
+  const changed = a.url !== b.url || a.sheet !== b.sheet || opened.length > 0 || closed.length > 0 || changedInputs.length > 0 || zonesChanged || textChanged || a.focus !== b.focus;
+  if (!changed) return { changed: false, text: "⚠️ 页面没有任何变化：这一步没有生效。" };
+  if (changedInputs.length && !zonesChanged && b.zones.length) parts.push("注意：输入框改了，但画布上的图块还没动，可能需要按 Tab 或回车提交后再核对");
+  if (changedInputs.length && b.zones.length > 3) parts.push("提示：在仪表板上改图块的位置和大小，直接用 dashboard_layout 一次填完并自动核对，比手动点输入框快");
+  return { changed: true, text: "页面变化：" + (parts.join("；") || "焦点移动了") };
 }
 
 export class TableauOps {
@@ -212,6 +271,8 @@ export class TableauOps {
       for (let i = 0; tab && !btn && i < 5; i++) {
         await sleep(i === 0 ? 500 : 1500);
         await this.hl([{ x: tab.x, y: tab.y }], L("切到“文件”页", "Open the Files tab"));
+        // 列表加载后页签位置可能变了：每次点之前重新找
+        tab = (await this.find((e) => /^tab\b/.test(e.role) && /^(文件|Files)$/.test(e.name))) ?? tab;
         await this.b.click(tab.x, tab.y);
         btn = await this.waitFor((e) => /^(从计算机上载|Upload from Computer)$/i.test(e.name), 3000);
       }
@@ -320,7 +381,50 @@ export class TableauOps {
 
   // ---------- 状态 ----------
 
+  // ---------- 页面快照：动作前后各取一次，比较界面到底有没有变化 ----------
+  async signature(): Promise<PageSig | null> {
+    try {
+      return (await this.b.wc.mainFrame.executeJavaScript(`(() => {
+        const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 2 && r.height > 2 && getComputedStyle(el).visibility !== 'hidden'; };
+        const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].filter(vis)
+          .map((d) => (d.getAttribute('aria-label') || d.querySelector('h1,h2,h3,[class*=Title],[class*=title]')?.textContent || 'dialog').trim().slice(0, 40));
+        const inputs = [...document.querySelectorAll('input[type=text],input[type=number],input:not([type]),textarea')].filter(vis).slice(0, 60)
+          .map((i) => (i.getAttribute('aria-label') || i.name || i.id || '').slice(0, 30) + '=' + String(i.value).slice(0, 30));
+        // 仪表板/工作表里的图块：类名或 data-tb-test-id 里带 zone 的元素
+        const zones = [...document.querySelectorAll('.tab-zone,[data-tb-test-id*=zone i]')].filter(vis).slice(0, 80)
+          .map((z) => { const r = z.getBoundingClientRect(); return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)].join(','); });
+        const ae = document.activeElement;
+        const focus = ae ? (ae.tagName + ':' + (ae.getAttribute('aria-label') || ae.name || '') + '=' + (ae.value != null ? String(ae.value).slice(0, 30) : '')).slice(0, 80) : '';
+        const t = document.body ? document.body.innerText : '';
+        let h = 0; for (let k = 0; k < t.length; k++) h = (h * 31 + t.charCodeAt(k)) | 0;
+        const sheet = [...document.querySelectorAll('[role=tab][aria-selected=true]')].map((x) => (x.getAttribute('aria-label') || x.textContent || '').trim()).filter(Boolean).slice(-1)[0] || '';
+        return { url: location.href, dialogs, inputs, zones, focus, textHash: h, sheet };
+      })()`)) as PageSig;
+    } catch {
+      return null;
+    }
+  }
+
+  // 数据连接断了：工作表显示“工作表不可用 / 数据源出了问题 / 不支持编辑”，或一直“正在处理文件”
+  async dataSourceBroken(): Promise<boolean> {
+    try {
+      return (await this.b.wc.mainFrame.executeJavaScript(
+        `/(工作表不可用|数据源出了问题|此数据连接当前不支持编辑|数据库不存在|Sheet unavailable|problem with the data source|does not support editing|database does not exist)/i.test(document.body.innerText)`,
+      )) as boolean;
+    } catch {
+      return false;
+    }
+  }
+
   async describeState(): Promise<string> {
+    // 登录过期时 Tableau 的数据连接、新建工作簿都会失败：先让用户重新登录
+    const auth = await this.b.authState().catch(() => null);
+    if (auth && (auth.state === "signed-out" || auth.state === "login-page")) {
+      return "⚠️ Tableau 登录已经过期（右上角出现了“登录”）。数据连接、新建工作簿都会因此失败。立即停止操作，用 ask_user 请用户先在右侧重新登录（不要替用户输入账号密码），登录好再继续。";
+    }
+    if (await this.dataSourceBroken()) {
+      return "⚠️ 数据连接已经断开：工作表显示“工作表不可用 / 数据源出了问题”（常见原因是 Tableau 登录过期或草稿开得太久）。这种情况再点、再上传、刷新页面都修不好，反而可能丢掉已经做好的工作。立即停止操作，告诉用户：已经做好的工作表还在，建议先不要关闭或刷新；可以让用户点“按记录重新做一遍”在新工作簿里重建，或手动在 Tableau 里“数据 > 替换数据源”。";
+    }
     let s: EditorState;
     try {
       s = await this.state();
@@ -635,7 +739,18 @@ export class TableauOps {
 
   async newWorksheet(name?: string): Promise<string> {
     const s0 = await this.state();
-    const btn = await this.find((e) => e.role.startsWith("button") && /^(新建工作表|New Worksheet)/.test(e.name) && e.y > 600);
+    // 底部标签栏和顶部工具栏都有“新建工作表”：取最靠下的那个（窗口高度不同，不能写死坐标）
+    // 刚改完标记类型时下拉框可能还没收起，读不到底部按钮：按 Esc 再找，最多三次
+    let btn: UiElement | undefined;
+    for (let i = 0; i < 3 && !btn; i++) {
+      if (i) {
+        await this.b.key("Escape").catch(() => {});
+        await sleep(800);
+      }
+      const all = (await this.b.readElements()).filter((e) => e.role.startsWith("button") && /^(新建工作表|New Worksheet)/.test(e.name));
+      const tabsY = s0.sheets[0]?.rect?.y ?? 300;
+      btn = all.filter((e) => e.y > Math.max(150, tabsY - 60)).sort((a, b) => b.y - a.y)[0];
+    }
     if (!btn) return "找不到底部的“新建工作表”按钮。";
     await this.hl([{ x: btn.x, y: btn.y }], L("底部“新建工作表”", "New Worksheet at the bottom"));
     await this.b.click(btn.x, btn.y);
@@ -670,6 +785,130 @@ export class TableauOps {
       ok = s.sheets.some((t) => t.name === newName);
     }
     return ok ? `已切到工作表「${newName}」。` : `⚠️ 重命名为「${newName}」可能没成功，当前标签：${s.sheets.map((t) => t.name).join("、")}`;
+  }
+
+  // ---------- 仪表板：读布局、按名字选图块、用布局面板的坐标框精确改位置和大小，并核对画布 ----------
+  private async dashboardRaw(): Promise<DashRaw | null> {
+    return (await this.b.wc.mainFrame.executeJavaScript(`(() => {
+      const R = (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
+      const zones = [...document.querySelectorAll('.tab-zone')].filter((z) => { const r = z.getBoundingClientRect(); return r.width > 4 && r.height > 4; });
+      if (!zones.length) return null;
+      // 最外层的布局区域就是仪表板画布
+      const roots = zones.filter((z) => /tabZone-layout/.test(z.className) && !z.parentElement.closest('.tab-zone'));
+      const root = roots.sort((a, b) => R(b).w * R(b).h - R(a).w * R(a).h)[0];
+      if (!root) return null;
+      const rr = R(root);
+      const kindOf = (c) => /tabZone-viz/.test(c) ? 'viz' : /tabZone-title/.test(c) ? 'title' : /tabZone-text/.test(c) ? 'text' : /tabZone-bitmap|tabZone-image/.test(c) ? 'image' : /tabZone-empty|tabZone-blank/.test(c) ? 'blank' : /tabZone-layout-flow/.test(c) ? 'flow' : /tabZone-layout/.test(c) ? 'container' : 'other';
+      const out = zones.filter((z) => z !== root).map((z) => {
+        const r = R(z);
+        const label = (z.getAttribute('aria-label') || '').trim();
+        const name = label.replace(/\\s*(可视化项|仪表板标题|视图|Visualization).*$/, '').replace(/\\s+/g, ' ').slice(0, 80);
+        const text = (z.innerText || '').slice(0, 400);
+        return {
+          id: z.id, kind: kindOf(z.className), name, label: label.slice(0, 120),
+          x: Math.round(r.x - rr.x), y: Math.round(r.y - rr.y), w: Math.round(r.w), h: Math.round(r.h),
+          cx: r.x + r.w / 2, cy: r.y + Math.min(r.h / 2, 30),
+          selected: /tabZoneSelected/.test(z.className),
+          floating: !z.closest('.tab-zone .tab-zone') || /floating/i.test(z.className),
+          broken: /工作表不可用|Sheet unavailable|数据源出了问题/.test(text),
+        };
+      });
+      const geo = [...document.querySelectorAll('.tab-ZoneGeometrySection input')].map((i) => { const r = i.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, value: i.value, disabled: i.disabled || i.readOnly }; });
+      return { root: { w: Math.round(rr.w), h: Math.round(rr.h) }, zones: out, geo };
+    })()`)) as DashRaw | null;
+  }
+
+  // 给模型看的仪表板布局 + 自动检查（出画布、互相遮挡、太小、图表报错）
+  async dashboardState(): Promise<string> {
+    const d = await this.dashboardRaw().catch(() => null);
+    if (!d) return "当前页面不是仪表板（没找到仪表板画布）。先用 switch_sheet 切到仪表板。";
+    const shown = d.zones.filter((z) => ["viz", "title", "text", "image", "blank"].includes(z.kind));
+    const lines = [`仪表板画布 ${d.root.w}×${d.root.h}，坐标以画布左上角为 0,0：`];
+    for (const z of shown) lines.push(`- ${z.kind === "viz" ? "图表" : z.kind === "title" ? "标题" : z.kind === "text" ? "文本" : z.kind === "image" ? "图片" : "空白"}「${z.name || z.id}」 x=${z.x} y=${z.y} 宽=${z.w} 高=${z.h}${z.selected ? "（已选中）" : ""}`);
+    const issues: string[] = [];
+    for (const z of shown) {
+      if (z.x < -2 || z.y < -2 || z.x + z.w > d.root.w + 2 || z.y + z.h > d.root.h + 2) issues.push(`「${z.name}」超出了画布`);
+      if (z.kind === "viz" && (z.w < 150 || z.h < 120)) issues.push(`「${z.name}」太小（${z.w}×${z.h}），图可能显示不全`);
+      if (z.broken) issues.push(`「${z.name}」显示“工作表不可用”`);
+    }
+    const viz = shown.filter((z) => z.kind === "viz" || z.kind === "title");
+    for (let i = 0; i < viz.length; i++)
+      for (let j = i + 1; j < viz.length; j++) {
+        const a = viz[i];
+        const b = viz[j];
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox > 8 && oy > 8) issues.push(`「${a.name}」和「${b.name}」互相遮挡`);
+      }
+    lines.push(issues.length ? "⚠️ 问题：" + issues.join("；") : "检查：没有出画布、遮挡或报错的图块。");
+    return lines.join("\n");
+  }
+
+  private findZone(d: DashRaw, name: string): DashZone | undefined {
+    const q = name.trim().toLowerCase();
+    const cands = d.zones.filter((z) => ["viz", "title", "text", "image", "blank", "container", "flow"].includes(z.kind));
+    return cands.find((z) => z.name.toLowerCase() === q) ?? cands.find((z) => z.name.toLowerCase().startsWith(q)) ?? cands.find((z) => z.label.toLowerCase().includes(q)) ?? cands.find((z) => z.id === name);
+  }
+
+  // 按名字选中图块；核对确实选中了
+  async selectZone(name: string): Promise<{ ok: boolean; text: string; zone?: DashZone }> {
+    const d = await this.dashboardRaw();
+    if (!d) return { ok: false, text: "当前页面不是仪表板。" };
+    const z = this.findZone(d, name);
+    if (!z) return { ok: false, text: `仪表板上没有叫「${name}」的图块。现有：${d.zones.filter((x) => x.kind !== "flow" && x.kind !== "container").map((x) => x.name).join("、")}` };
+    if (!z.selected) {
+      await this.hl([{ x: z.cx, y: z.cy }], L(`选中「${z.name}」`, `Select ${z.name}`));
+      await this.b.click(z.cx, z.cy);
+      await sleep(500);
+    }
+    const d2 = await this.dashboardRaw();
+    const z2 = d2 && this.findZone(d2, z.id);
+    if (!z2?.selected) return { ok: false, text: `点了「${z.name}」，但它没有变成选中状态。` };
+    return { ok: true, text: `已选中「${z.name}」。`, zone: z2 };
+  }
+
+  // 用“布局”面板里的 X / Y / 宽度 / 高度 输入框改图块，每个值输入后按 Tab 提交，最后核对画布上的实际位置
+  async setZoneGeometry(name: string, want: { x?: number; y?: number; w?: number; h?: number }): Promise<string> {
+    const sel = await this.selectZone(name);
+    if (!sel.ok) return sel.text;
+    let d = await this.dashboardRaw();
+    if (!d?.geo.length) {
+      // 布局面板没打开：点左侧“布局”页签
+      const tab = await this.find((e) => e.role === "tab" && /^(布局|Layout)$/.test(e.name));
+      if (tab) {
+        await this.b.click(tab.x, tab.y);
+        await sleep(500);
+        d = await this.dashboardRaw();
+      }
+    }
+    if (!d?.geo.length || d.geo.length < 4) return "没找到布局面板里的位置和大小输入框（左侧“布局”页签）。";
+    const order: (keyof typeof want)[] = ["x", "y", "w", "h"];
+    const typed: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const k = order[i];
+      const v = want[k];
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      const f = d.geo[i];
+      if (f.disabled) {
+        typed.push(`${k} 不能改（输入框是灰的）`);
+        continue;
+      }
+      await this.b.click(f.x, f.y, { clickCount: 3 });
+      await this.b.key("cmd+a").catch(() => {});
+      await this.b.typeText(String(Math.round(v)));
+      await this.b.key("Tab");
+      await sleep(350);
+      typed.push(`${k}=${Math.round(v)}`);
+    }
+    await sleep(600);
+    const after = await this.dashboardRaw();
+    const z = after && this.findZone(after, sel.zone!.id);
+    if (!z) return `已输入 ${typed.join("，")}，但之后找不到这个图块了，请用 dashboard_state 看看。`;
+    const got = { x: z.x, y: z.y, w: z.w, h: z.h };
+    const off = order.filter((k) => typeof want[k] === "number" && Math.abs(got[k] - (want[k] as number)) > 6);
+    const now = `现在画布上「${z.name}」 x=${z.x} y=${z.y} 宽=${z.w} 高=${z.h}`;
+    if (!off.length) return `✅ 已生效：${typed.join("，")}。${now}。`;
+    return `⚠️ 已输入 ${typed.join("，")}，但画布上 ${off.join("、")} 没有变成要的值。${now}。平铺容器里的图块位置由容器决定，改位置请把它设为浮动，或调整同一容器里其他图块的大小。`;
   }
 
   async switchSheet(name: string): Promise<string> {

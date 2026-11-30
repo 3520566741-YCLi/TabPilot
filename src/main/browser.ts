@@ -463,13 +463,13 @@ export class TableauBrowser {
       const code = [...document.querySelectorAll('input[autocomplete=one-time-code],input[name*=code i],input[inputmode=numeric]')].some(vis);
       return {
         cookie: /cookie/i.test(text) && btn(/接受所有 Cookie|Accept All Cookies|接受全部|Accept/i),
-        signedIn: btn(/切换用户选项菜单|User options|用户选项|Account menu/i) || !!document.getElementById('shelf-columns'),
+        signedIn: btn(/切换用户选项菜单|User options|用户选项|Account menu/i) || !![...document.querySelectorAll('[id^="shelf-columns"]')].find((e) => /^shelf-columns(-\\d+)?$/.test(e.id)),
         signInBtn: btn(/^(Sign In|登录)$/),
         signUpBtn: btn(/^(Sign Up|注册)$/),
         pwd, email, code,
         verifyText: /(验证码|verification code|verify your email|验证您的电子邮件|check your email|查看您的邮箱)/i.test(text),
         signupText: /(create (an |your )?account|创建(您的)?帐户|创建账户|注册 Tableau)/i.test(text),
-        editor: !!document.getElementById('shelf-columns'),
+        editor: !![...document.querySelectorAll('[id^="shelf-columns"]')].find((e) => /^shelf-columns(-\\d+)?$/.test(e.id)),
         // 未保存的 Web 制作草稿在 Tableau 服务器上过期后，重新打开会报“意外错误 / Failed to fetch”
         missing: /(找不到(该|此|这个)?(页面|作品|可视化)|页面不存在|Page Not Found|can'?t find (that|this) (page|viz)|no longer available|已被删除)/i.test(text),
         broken: /(意外错误|Unexpected error|Failed to fetch|something has gone wrong rendering|会话已过期|session (has )?expired|无法(打开|加载)(此|该)?工作簿|could not (open|load) (the |this )?workbook)/i.test(text),

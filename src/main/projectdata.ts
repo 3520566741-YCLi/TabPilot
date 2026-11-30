@@ -146,3 +146,39 @@ export function thumbDataUrl(id: string): string | null {
     return null;
   }
 }
+
+// ---------- 续跑进度 ----------
+// 每次运行里模型记下的进度（checkpoint），以及这次运行是怎么结束的；下次“继续”时交给模型
+export interface ResumeState {
+  done: string[];
+  todo: string[];
+  blocker: string;
+  pausedReason: string; // "stall" | "total" | "" （正常结束为空）
+  at: number;
+}
+
+export function loadResume(id: string): ResumeState | null {
+  if (!isProjectId(id)) return null;
+  return readJSON<ResumeState | null>(path.join(projectDir(id), "resume.json"), null);
+}
+
+export function saveResume(id: string, r: ResumeState | null) {
+  if (!isProjectId(id)) return;
+  try {
+    const f = path.join(ensureDir(id), "resume.json");
+    if (!r) fs.rmSync(f, { force: true });
+    else writeJSON(f, r);
+  } catch {
+    // 忽略
+  }
+}
+
+// 运行耗时记录：每次运行一行，方便查慢在哪
+export function appendRunLog(id: string, entry: unknown) {
+  if (!isProjectId(id)) return;
+  try {
+    fs.appendFileSync(path.join(ensureDir(id), "runs.jsonl"), JSON.stringify(entry) + "\n", { mode: 0o600 });
+  } catch {
+    // 忽略
+  }
+}

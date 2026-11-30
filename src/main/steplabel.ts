@@ -93,6 +93,14 @@ export function stepLabel(name: string, rawInput: unknown): string {
       return L("保存到你的 Tableau Public（不在主页显示）", "Save to your Tableau Public (hidden from profile)");
     case "check_saved":
       return L("确认已保存并隐藏", "Check it's saved and hidden");
+    case "checkpoint":
+      return L("记下进度", "Save progress");
+    case "dashboard_state":
+      return L("核对仪表板布局", "Check the dashboard layout");
+    case "dashboard_layout":
+      return L(`调整「${short(i.zone)}」的位置和大小`, `Position ${short(i.zone)}`);
+    case "check_image":
+      return L("检查导出的图片", "Check the exported image");
     case "guide_step":
       return L("带你做这一步", "Guide you through this step");
     case "offer_choices":

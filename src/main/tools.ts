@@ -1,14 +1,16 @@
 // 与模型提供方无关的工具定义和执行。每个工具返回文本，可选附带一张截图。
+import { nativeImage } from "electron";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { TableauBrowser, UiElement } from "./browser";
-import { TableauOps } from "./tableau";
+import { describeSigChange, TableauOps } from "./tableau";
 import { parseWorkbook, describeSpec } from "./twb";
 import { inspectDataFile } from "./data";
 import { verifyStep } from "./jev";
 import { searchExamples } from "./examples-search";
 import { L } from "./i18n";
+import { docsDir } from "./docsdir";
 import type { AgentEvent } from "./agent";
 import type { ProjectState } from "./projects";
 
@@ -262,6 +264,35 @@ export const TOOL_DEFS: ToolDef[] = [
   },
 
   {
+    name: "dashboard_state",
+    description:
+      "读当前仪表板的布局：画布大小、每个图块（图表/标题/文本）的名字、位置和大小，并自动检查有没有出画布、互相遮挡、太小或“工作表不可用”。排版前后都用它核对，不要靠截图猜位置。",
+    input_schema: obj({}),
+  },
+  {
+    name: "dashboard_layout",
+    description:
+      "精确调整仪表板上某个图块：按名字选中它，在左侧“布局”面板的 X / Y / 宽度 / 高度 框里输入数值，每个值按 Tab 提交，然后核对画布上的实际位置。返回“✅ 已生效”才算改好；返回 ⚠️ 说明输入了但没生效（平铺容器里的图块位置由容器决定）。坐标以画布左上角为 0,0。",
+    input_schema: obj(
+      { zone: { type: "string", description: "图块名字（工作表名或标题），见 dashboard_state" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" } },
+      ["zone"],
+    ),
+  },
+  {
+    name: "check_image",
+    description: "打开一张导出的图片（PNG/JPG）给你看，用来核对导出的仪表板里是不是所有图都在、标签有没有被截断。导出后、告诉用户完成之前用。",
+    input_schema: obj({ path: { type: "string" } }, ["path"]),
+  },
+  {
+    name: "checkpoint",
+    description:
+      "记录当前进度（长任务中途、或被提醒“阶段检查”时调用）：done 写已经完成并核对过的子任务，todo 写还没做的，blocker 写当前卡点（没有就空字符串）。下次接着做时会用到这份记录，避免重复做。",
+    input_schema: obj(
+      { done: { type: "array", items: { type: "string" } }, todo: { type: "array", items: { type: "string" } }, blocker: { type: "string" } },
+      ["done", "todo", "blocker"],
+    ),
+  },
+  {
     name: "offer_choices",
     description:
       "在聊天里给用户一张选项卡片（可单选或多选，底部有“确定”），用户选好后会作为下一条消息发回给你。用于：用户问“能做什么图/有什么办法”这类问题时，列出可选项让用户挑，挑完再动手。title 一句话问题；detail 可选，一两句说明依据（例如数据里有哪些字段）；options 2~8 项，每项 label 不超过 20 字、hint 不超过 40 字（说明这张图回答什么问题）；multi=true 允许多选。调用后不要自己开始做，等用户选。",
@@ -309,6 +340,16 @@ const DANGEROUS = /(发布|publish|保存|save|另存为|make.*public|公开|删
 // 可以按顺序重放、重建工作簿的操作
 // 保存那一轮允许的操作（隐藏作品时要在作品页点设置开关）
 const SAVE_TURN_TOOLS = new Set(["save_workbook", "check_saved", "screenshot", "tableau_state", "read_page", "click", "open_url", "wait", "key", "ask_user"]);
+// 低层操作：用来判断是不是在原地打转
+const LOW_LEVEL = new Set(["click", "drag", "type_text", "key", "scroll", "screenshot", "read_page", "wait"]);
+const IDLE_LIMIT = 45;
+export function newStats() {
+  return { toolMs: 0, waitMs: 0, steps: 0, repeats: 0, noEffect: 0, modelMs: 0, modelCalls: 0, tokensIn: 0, tokensOut: 0, cacheHit: 0, byTool: {} as Record<string, { n: number; ms: number }> };
+}
+// 动作前后要核对页面变化的操作
+const VERIFY_ACTIONS = new Set(["click", "drag", "type_text", "key"]);
+// 这些工具成功一次就算有实际进展
+const PROGRESS_TOOLS = new Set(["guide_step", "offer_choices", "save_workbook", "export_view", "wait_download", "dashboard_layout", "checkpoint"]);
 // 会改动右侧页面的操作：教我做时由用户自己完成
 const HANDS_ON = new Set(["click", "drag", "type_text", "key", "scroll", "open_url", "open_web_authoring", "add_to_shelf", "remove_from_shelf", "set_mark_type", "new_worksheet", "switch_sheet", "rename_sheet", "upload_file", "export_view"]);
 export const RECIPE_TOOLS = new Set(["open_web_authoring", "upload_file", "add_to_shelf", "remove_from_shelf", "set_mark_type", "new_worksheet", "rename_sheet", "switch_sheet"]);
@@ -323,6 +364,19 @@ export class ToolHost {
   onDataUploaded: ((file: string) => void) | null = null; // 上传成功后把数据文件复制一份到项目文件夹
   // 用户点了“保存”并同意过发布说明：这一轮里点“发布/保存”不再弹确认（删除类操作仍要确认）
   saveApproved = false;
+  // 原地打转检测：连续很多步都只是截图/点击/按键，却没有任何一步建图操作成功，就让助手停下来说明卡在哪
+  idleSteps = 0;
+  // 执行统计（每次运行清零）：真正的进展次数、各工具耗时、等待、重复动作
+  progress = 0;
+  stats = newStats();
+  private tried = new Map<string, number>(); // 同一页面状态下同一个动作没效果的次数
+  onCheckpoint: ((c: { done: string[]; todo: string[]; blocker: string }) => void) | null = null;
+  resetRunStats() {
+    this.progress = 0;
+    this.idleSteps = 0;
+    this.tried.clear();
+    this.stats = newStats();
+  }
   saveTarget: { name: string; overwrite: boolean } | null = null;
   onSaved: ((r: { profile: string; repo: string; view: string; hidden: boolean }) => void) | null = null;
   suggestions = true;
@@ -420,7 +474,50 @@ export class ToolHost {
         isError: true,
       };
     }
+    if (LOW_LEVEL.has(name) && this.idleSteps >= IDLE_LIMIT) {
+      return {
+        text: `已经连续 ${IDLE_LIMIT} 步只是在点击、截图、按键，没有任何建图操作成功，说明当前方法行不通。现在停止操作，用两三句话告诉用户：卡在哪一步、看到了什么、建议用户怎么做（例如手动完成这一步，或换一种做法）。`,
+        isError: true,
+      };
+    }
+    // 会改界面的低层动作：动作前后各拍一次页面快照，核对到底有没有生效
+    const verify = VERIFY_ACTIONS.has(name);
+    const before = verify ? await this.ops.signature() : null;
+    const repeatKey = verify && before ? name + JSON.stringify(input) + before.textHash + before.zones.join("|") + before.dialogs.join("|") : "";
+    if (repeatKey && (this.tried.get(repeatKey) ?? 0) >= 2) {
+      this.stats.repeats++;
+      return {
+        text: "同一个动作在同样的页面状态下已经试了 2 次都没有效果，不要再重复。换一种方法（例如：拖动不生效就改用布局面板里的位置/大小输入框，输入后按 Tab 提交再核对；菜单点不开就用 read_page 找准元素），备选方法也不行就停下来告诉用户卡在哪一步。",
+        isError: true,
+      };
+    }
+    const t0 = Date.now();
     const r = await this.run(name, input, opts);
+    const ms = Date.now() - t0;
+    this.stats.steps++;
+    this.stats.toolMs += ms;
+    if (name === "wait") this.stats.waitMs += ms;
+    const bt = (this.stats.byTool[name] ??= { n: 0, ms: 0 });
+    bt.n++;
+    bt.ms += ms;
+    if (verify && !r.isError) {
+      await sleep(name === "type_text" ? 150 : 450);
+      const after = await this.ops.signature();
+      const ch = describeSigChange(before, after);
+      if (ch.text) r.text += "\n" + ch.text;
+      // 全选、方向键这类按键本来就不会改页面，不算“没生效”
+      const selectionKey = name === "key" && /^((cmd|command|meta|ctrl|control)\+(a|c)|shift\+.*|arrow\w*|left|right|up|down|home|end)$/i.test(String(input.combo ?? "").replace(/\s+/g, ""));
+      if (!ch.changed && selectionKey) r.text = r.text.replace(/\n⚠️ 页面没有任何变化：这一步没有生效。$/, "");
+      else if (!ch.changed) {
+        this.stats.noEffect++;
+        this.tried.set(repeatKey, (this.tried.get(repeatKey) ?? 0) + 1);
+      } else if (after && before && after.zones.join("|") !== before.zones.join("|")) this.progress++;
+    }
+    if (LOW_LEVEL.has(name)) this.idleSteps++;
+    else if (!r.isError && (RECIPE_TOOLS.has(name) || PROGRESS_TOOLS.has(name))) {
+      this.idleSteps = 0;
+      if (!/^(⚠️|没有|找不到|当前不在|不认识|打开了下拉框|没能)/.test(r.text)) this.progress++;
+    }
     if (!r.isError && RECIPE_TOOLS.has(name) && !/^(⚠️|没有|找不到|当前不在|不认识|打开了下拉框|没能)/.test(r.text)) this.onStep?.(name, input);
     if (!r.isError && MUTATING.has(name) && !/^(⚠️|没有|找不到|当前不在|不认识|打开了下拉框)/.test(r.text)) {
       const summary = this.summarize(name, input);
@@ -493,6 +590,10 @@ export class ToolHost {
         return { text: "已输入" };
       case "key": {
         const combo = String(input.combo);
+        // 刷新、关闭、后退这类按键会让 Tableau 网页重新加载或离开，正在做的草稿可能丢失：一律不按
+        if (/^((cmd|command|meta|ctrl|control)\+(shift\+)?(r|w|q|\[)|f5|browserback|alt\+left)$/i.test(combo.replace(/\s+/g, ""))) {
+          return { text: "这个按键会刷新或离开 Tableau 页面，可能丢掉还没保存的工作，已拒绝。遇到页面卡住时请停下来告诉用户。", isError: true };
+        }
         // ⌘S / Ctrl+S 会保存（=公开发布到 Tableau Public）；发布类对话框里按回车也等于点“保存/发布”
         let unknownFocus = false;
         let risky = /^(cmd|command|meta|ctrl|control)\+(shift\+)?s$/i.test(combo.replace(/\s+/g, ""));
@@ -592,8 +693,15 @@ export class ToolHost {
       case "rename_sheet":
         return { text: await this.ops.renameSheet(input.old_name ?? "", String(input.new_name)) };
       case "new_worksheet":
-        return { text: await this.ops.newWorksheet(input.name) };
+      {
+        // 没建成要明确报错：否则后面的字段会放进当前这张旧表
+        const text = await this.ops.newWorksheet(input.name);
+        return { text, isError: /^(找不到|点击了新建)/.test(text) };
+      }
       case "upload_file": {
+        if (await this.ops.dataSourceBroken()) {
+          return { text: "当前工作簿的数据连接已经断开，在这里重新上传会一直卡住。不要再试，停下来告诉用户（已做好的工作表还在，可以按记录在新工作簿里重建）。", isError: true };
+        }
         const c = checkDataPath(String(input.path));
         if (!c.ok) return { text: c.error, isError: true };
         const p = c.path;
@@ -720,6 +828,41 @@ export class ToolHost {
             ? `已保存，并且不在个人主页显示。作品地址：${page}。下次打开这个项目会直接打开它继续编辑。现在用一两句话告诉用户结果，然后结束。`
             : `已保存，但现在还显示在个人主页上。请打开 ${page}，点作品右上角的设置，把“在个人资料上显示”关掉，然后用 open_url 回到 https://public.tableau.com/authoring/${hit.repo}/${sheet} ，再调用 check_saved 确认。`,
         };
+      }
+      case "dashboard_state":
+        return { text: await this.ops.dashboardState() };
+      case "dashboard_layout": {
+        const r = await this.ops.setZoneGeometry(String(input.zone ?? ""), { x: input.x, y: input.y, w: input.width, h: input.height });
+        return { text: r, isError: !r.startsWith("✅") && !r.startsWith("⚠️") };
+      }
+      case "check_image": {
+        // 只能看 TabPilot 自己导出的图片：别的图片可能是用户的私人文件，不能发给模型
+        let p = "";
+        try {
+          p = fs.realpathSync(path.resolve(expandHome(String(input.path ?? ""))));
+        } catch {
+          return { text: "图片不存在。", isError: true };
+        }
+        const inside = [path.join(os.homedir(), "Downloads", "TabPilot"), docsDir()].some((root) => {
+          try {
+            const rel = path.relative(fs.realpathSync(root), p);
+            return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+          } catch {
+            return false;
+          }
+        });
+        if (!inside || !/\.(png|jpe?g)$/i.test(p)) return { text: "只能打开 TabPilot 导出的 PNG/JPG 图片。", isError: true };
+        const img = nativeImage.createFromPath(p);
+        if (img.isEmpty()) return { text: "图片打不开。", isError: true };
+        const { width, height } = img.getSize();
+        const scaled = width > 1600 ? img.resize({ width: 1600 }) : img;
+        return { text: `图片 ${path.basename(p)}：${width}×${height}。请逐个确认每张图都完整出现在图里；缺了或被截断就算没完成。`, image: { data: scaled.toJPEG(80).toString("base64"), mediaType: "image/jpeg" } };
+      }
+      case "checkpoint": {
+        const arr = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).slice(0, 200)).slice(0, 30) : []);
+        const c = { done: arr(input.done), todo: arr(input.todo), blocker: String(input.blocker ?? "").slice(0, 300) };
+        this.onCheckpoint?.(c);
+        return { text: `已记录进度：完成 ${c.done.length} 项，待办 ${c.todo.length} 项。继续做待办里的下一项。` };
       }
       case "offer_choices": {
         const opts = (Array.isArray(input.options) ? input.options : [])

@@ -3,7 +3,7 @@
 import { stepLabel } from "./steplabel";
 import Anthropic from "@anthropic-ai/sdk";
 import { ToolHost, TOOL_DEFS, ToolResult } from "./tools";
-import { ProviderId } from "./settings";
+import { ProviderId, mockLLM } from "./settings";
 import { systemPrompt } from "./prompt";
 import { inspectDataFile } from "./data";
 import { providerInfo } from "./providers";
@@ -24,6 +24,8 @@ export type AgentEvent =
   | { type: "status"; text: string }
   | { type: "file"; path: string }
   | { type: "usage"; model: string; input: number; output: number; cacheRead: number }
+  | { type: "paused"; reason: "stall" | "total"; text: string } // 步数预算用完或连续没进展，暂停（可以“继续”）
+  | { type: "stats"; steps: number; seconds: number; modelSeconds: number; modelCalls: number; toolSeconds: number; waitSeconds: number; repeats: number; noEffect: number; tokensIn: number; tokensOut: number; cacheHit: number }
   | { type: "error"; text: string }
   | { type: "done"; stopped?: boolean };
 
@@ -96,7 +98,36 @@ function stripImages(v: unknown): unknown {
   return v;
 }
 
-const MAX_STEPS = 160;
+// 步数预算：一次运行分成若干段，每段 SEGMENT_STEPS 步；整次运行最多 TOTAL_STEPS 步。
+// 每段结束时看有没有实际进展：有就让模型记一次进度（checkpoint）再继续；没有就停下来说明卡点。
+// 用完总预算也停下来，进度存在项目里，用户说“继续”时从这里接着做。（测试时可用环境变量调小）
+const SEGMENT_STEPS = Number(process.env.TABPILOT_SEGMENT_STEPS) || 40;
+const TOTAL_STEPS = Number(process.env.TABPILOT_TOTAL_STEPS) || 200;
+
+type BudgetVerdict = "go" | "checkpoint" | "stall" | "total";
+function makeBudget(o: AgentOptions) {
+  let lastProgress = o.tools.progress;
+  return (step: number): BudgetVerdict => {
+    if (step >= TOTAL_STEPS) return "total";
+    if (step > 0 && step % SEGMENT_STEPS === 0) {
+      if (o.tools.progress <= lastProgress) return "stall";
+      lastProgress = o.tools.progress;
+      return "checkpoint";
+    }
+    return "go";
+  };
+}
+const CHECKPOINT_NOTE = "【阶段检查】这一段步数用完了。先调用 checkpoint 记下：已完成并核对过的子任务、待办、当前卡点；然后接着做待办里的下一项。不要重做已完成的部分。";
+function pausedEvent(o: AgentOptions, reason: "stall" | "total") {
+  o.emit({
+    type: "paused",
+    reason,
+    text:
+      reason === "stall"
+        ? L(`这一段 ${SEGMENT_STEPS} 步都没有实际进展，已暂停，避免原地打转。已完成的部分都保留着。`, `No real progress in the last ${SEGMENT_STEPS} steps, so TabPilot paused to avoid going in circles. Finished work is kept.`)
+        : L(`这次运行已用完 ${TOTAL_STEPS} 步的预算，先停在这里。进度已记下，说“继续”会从这里接着做。`, `This run used its ${TOTAL_STEPS}-step budget and paused here. Progress is saved; say "continue" to pick up from here.`),
+  });
+}
 
 export class Agent {
   running = false;
@@ -106,7 +137,15 @@ export class Agent {
   // 运行中用户插话（引导）：在下一次请求模型前并入上下文
   private steerQueue: string[] = [];
 
+  onPaused: ((reason: "stall" | "total" | "error") => void) | null = null;
+
   constructor(private o: AgentOptions) {
+    // 暂停事件同时告诉外面（用来保存续跑进度）
+    const emit = o.emit;
+    o.emit = (ev) => {
+      if (ev.type === "paused") this.onPaused?.(ev.reason);
+      emit(ev);
+    };
     this.provider = o.provider;
     const take = () => this.steerQueue.splice(0);
     this.adapter = o.provider === "claude" ? new ClaudeAdapter(o, () => this.stopped(), take) : new OpenAICompatAdapter(o, () => this.stopped(), take);
@@ -131,6 +170,7 @@ export class Agent {
     this.running = true;
     this.abort = new AbortController();
     this.steerQueue = [];
+    const t0 = Date.now();
     try {
       await this.adapter.runTurn(input, this.abort.signal);
       // 模型已经收尾但还有没并进去的引导：接着按新消息处理
@@ -143,10 +183,26 @@ export class Agent {
       if (this.abort.signal.aborted) this.o.emit({ type: "done", stopped: true });
       else {
         this.o.emit({ type: "error", text: describeError(e) });
+        this.onPaused?.("error");
         this.o.emit({ type: "done" });
       }
     } finally {
       this.running = false;
+      const st = this.o.tools.stats;
+      this.o.emit({
+        type: "stats",
+        steps: st.steps,
+        seconds: Math.round((Date.now() - t0) / 1000),
+        modelSeconds: Math.round(st.modelMs / 1000),
+        modelCalls: st.modelCalls,
+        toolSeconds: Math.round(st.toolMs / 1000),
+        waitSeconds: Math.round(st.waitMs / 1000),
+        repeats: st.repeats,
+        noEffect: st.noEffect,
+        tokensIn: st.tokensIn,
+        tokensOut: st.tokensOut,
+        cacheHit: st.cacheHit,
+      });
     }
   }
 
@@ -232,8 +288,18 @@ class ClaudeAdapter implements ProviderAdapter {
     content.push({ type: "text", text });
     this.messages.push({ role: "user", content });
     const tools: Anthropic.Beta.BetaTool[] = TOOL_DEFS.map((t) => ({ ...t, strict: true }));
-    for (let step = 0; step < MAX_STEPS; step++) {
+    const budget = makeBudget(this.o);
+    for (let step = 0; ; step++) {
       if (this.isStopped()) return;
+      const v = budget(step);
+      if (v === "stall" || v === "total") return pausedEvent(this.o, v);
+      if (v === "checkpoint") {
+        // 上一条通常是装工具结果的 user 消息：把提醒并进去，避免连续两条 user
+        const last = this.messages[this.messages.length - 1];
+        if (last && last.role === "user" && Array.isArray(last.content)) (last.content as Anthropic.Beta.BetaContentBlockParam[]).push({ type: "text", text: CHECKPOINT_NOTE });
+        else this.messages.push({ role: "user", content: [{ type: "text", text: CHECKPOINT_NOTE }] });
+      }
+      const tModel = Date.now();
       const stream = this.client.beta.messages.stream(
         {
           model: this.model,
@@ -265,6 +331,11 @@ class ClaudeAdapter implements ProviderAdapter {
         if (delta) this.o.emit({ type: "thinking", delta });
       });
       const message = await stream.finalMessage();
+      this.o.tools.stats.modelMs += Date.now() - tModel;
+      this.o.tools.stats.modelCalls++;
+      this.o.tools.stats.tokensIn += message.usage.input_tokens + (message.usage.cache_read_input_tokens ?? 0);
+      this.o.tools.stats.tokensOut += message.usage.output_tokens;
+      this.o.tools.stats.cacheHit += message.usage.cache_read_input_tokens ?? 0;
       this.o.emit({
         type: "usage",
         model: message.model,
@@ -304,7 +375,6 @@ class ClaudeAdapter implements ProviderAdapter {
       trimOldScreenshots(this.messages);
       if (this.isStopped() || message.stop_reason === "max_tokens") return;
     }
-    this.o.emit({ type: "error", text: L(`已执行 ${MAX_STEPS} 步仍未完成，已自动停止。`, `Not finished after ${MAX_STEPS} steps. Stopped.`) });
   }
 }
 
@@ -364,7 +434,7 @@ class OpenAICompatAdapter implements ProviderAdapter {
     this.key = o.apiKey;
     this.model = o.model;
     const info = providerInfo(o.provider)!;
-    this.baseURL = info.baseURL;
+    this.baseURL = mockLLM() || info.baseURL;
     this.label = info.name;
     this.vision = info.vision;
   }
@@ -378,11 +448,12 @@ class OpenAICompatAdapter implements ProviderAdapter {
     // 能不能看图按具体模型实测一次（结果缓存）
     if (!this.probed) {
       this.probed = true;
-      this.vision = await probeVision(this.o.provider, this.baseURL, this.key, this.model);
+      this.vision = mockLLM() ? true : await probeVision(this.o.provider, this.baseURL, this.key, this.model);
     }
     if (this.messages.length === 0) this.messages.push({ role: "system", content: systemPrompt(this.vision) });
-    // 新一轮用户输入开始：上一轮的推理内容不再回传
+    // 新一轮用户输入开始：上一轮的推理内容不再回传；以前几轮的工具结果和截图压缩掉，只留结论
     for (const m of this.messages) delete m.reasoning_content;
+    compactOldTurns(this.messages);
     let text = (input.text || "（见附件）") + (await describeFiles(input.files)) + (input.tutorial ? TUTORIAL_ON : TUTORIAL_OFF) + langNote(input.lang);
     if (input.images?.length && !this.vision) text += `\n\n（用户附了 ${input.images.length} 张图片，但当前模型看不到图片。请告诉用户需要用文字描述图片内容，或换一个能看图的 AI。）`;
     if (input.images?.length && this.vision) {
@@ -394,10 +465,30 @@ class OpenAICompatAdapter implements ProviderAdapter {
       type: "function",
       function: { name: t.name, description: t.description, parameters: t.input_schema },
     }));
-    for (let step = 0; step < MAX_STEPS; step++) {
+    const budget = makeBudget(this.o);
+    for (let step = 0; ; step++) {
       if (this.isStopped()) return;
+      const v = budget(step);
+      if (v === "stall" || v === "total") return pausedEvent(this.o, v);
+      if (v === "checkpoint") this.messages.push({ role: "user", content: CHECKPOINT_NOTE });
       trimHistory(this.messages);
-      const { msg, finish } = await this.streamOnce(tools, signal);
+      const tModel = Date.now();
+      // 网络抖动（连接中断、5xx）自动重试两次，间隔 2 秒、5 秒；用户停止或 Key 错误不重试
+      let res: { msg: DSMessage; finish: string } | null = null;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          res = await this.streamOnce(tools, signal);
+          break;
+        } catch (e) {
+          const m = e instanceof Error ? e.message : String(e);
+          if (signal.aborted || attempt >= 2 || !/(连接中断|网络连接失败|connection dropped|Can't connect|服务暂时|5\d\d)/i.test(m)) throw e;
+          this.o.emit({ type: "status", text: L("网络中断，正在重试…", "Connection dropped, retrying…") });
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 2000 : 5000));
+        }
+      }
+      const { msg, finish } = res!;
+      this.o.tools.stats.modelMs += Date.now() - tModel;
+      this.o.tools.stats.modelCalls++;
       const calls: DSCall[] = msg.tool_calls ?? [];
       // 官方规则：发生过工具调用的推理模型，同一轮内需回传 reasoning_content
       this.messages.push({
@@ -442,7 +533,6 @@ class OpenAICompatAdapter implements ProviderAdapter {
       if (steer.length) this.messages.push({ role: "user", content: steerNote(steer) });
       if (truncated) return;
     }
-    this.o.emit({ type: "error", text: L(`已执行 ${MAX_STEPS} 步仍未完成，已自动停止。`, `Not finished after ${MAX_STEPS} steps. Stopped.`) });
   }
 
   // 一次流式请求（SSE），边收边发 text / thinking 事件，返回拼好的 assistant 消息
@@ -502,6 +592,9 @@ class OpenAICompatAdapter implements ProviderAdapter {
             continue;
           }
           if (j.usage) {
+            this.o.tools.stats.tokensIn += j.usage.prompt_tokens ?? 0;
+            this.o.tools.stats.tokensOut += j.usage.completion_tokens ?? 0;
+            this.o.tools.stats.cacheHit += j.usage.prompt_cache_hit_tokens ?? 0;
             this.o.emit({
               type: "usage",
               model: this.model,
@@ -575,6 +668,18 @@ interface DSMessage {
 }
 
 // 历史过长时，把较早的工具结果替换成占位，只保留最近 8 条完整结果
+// 每次新的用户消息开始前调用：之前几轮里的截图去掉，工具结果只留开头一句（模型需要的是结论，不是整段界面文字）。
+// 只在轮次开始时做一次，同一轮里前缀保持不变，服务商的上下文缓存能继续命中。
+function compactOldTurns(messages: OAMessage[]) {
+  for (const m of messages) {
+    if (m.role === "tool" && typeof m.content === "string" && m.content.length > 160) m.content = m.content.slice(0, 160) + "…";
+    if (m.role === "user" && Array.isArray(m.content)) {
+      const parts = (m.content as OAPart[]).filter((p) => p.type !== "image_url");
+      m.content = parts.length ? parts : "[截图已省略]";
+    }
+  }
+}
+
 function trimHistory(messages: OAMessage[]) {
   // 截图只保留最近 2 条消息里的，更早的换成文字占位
   const withImg = messages.map((m, i) => (Array.isArray(m.content) && m.content.some((p) => p.type === "image_url") ? i : -1)).filter((i) => i >= 0);

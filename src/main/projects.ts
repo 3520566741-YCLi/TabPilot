@@ -49,6 +49,10 @@ const storeFile = () => path.join(app.getPath("userData"), "projects.json");
 // 每个项目的本地资料：聊天记录、AI 上下文、可重建步骤、缩略图
 // 项目 id 只能是 4~16 位字母数字；不合格直接报错，避免拼出 projects 目录本身（删除时会把所有项目资料一起删掉）
 export const isProjectId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9]{4,16}$/i.test(id);
+// 正在关闭的页面：关闭时 Tableau 网页会发“结束会话”的请求，把还没保存的草稿在服务器上删掉。
+// 主进程看到这些页面发出的请求一律拦下，草稿下次打开还能接着用
+export const closingPages = new Set<number>();
+
 export const projectDir = (id: string) => {
   if (!isProjectId(id)) throw new Error("无效的项目 id");
   return path.join(app.getPath("userData"), "projects", id);
@@ -259,6 +263,8 @@ export class ProjectManager {
     const l = this.live.get(id);
     if (!l) return this.state();
     this.win.contentView.removeChildView(l.view);
+    closingPages.add(l.view.webContents.id);
+    void l.view.webContents.executeJavaScript("try{navigator.sendBeacon=()=>true}catch(e){}").catch(() => {});
     l.view.webContents.close();
     this.live.delete(id);
     this.order = this.order.filter((x) => x !== id);
@@ -384,6 +390,14 @@ export class ProjectManager {
 
   browserOf(id: string): TableauBrowser | null {
     return this.live.get(id)?.browser ?? null;
+  }
+
+  // 退出软件前：所有页面都标记为正在关闭（见 closingPages）
+  markAllClosing() {
+    for (const l of this.live.values()) {
+      closingPages.add(l.view.webContents.id);
+      void l.view.webContents.executeJavaScript("try{navigator.sendBeacon=()=>true}catch(e){}").catch(() => {});
+    }
   }
 
   hasActive(): boolean {
