@@ -423,6 +423,19 @@ function handleAgentEvent(ev) {
       add(box);
       break;
     }
+    case "notice": {
+      // 提醒：例如草稿闲置太久快被 Tableau 断开，带一个“保存”按钮
+      const box = el("div", "msg note paused");
+      box.append(el("div", "", ev.text));
+      if (ev.save && !replaying) {
+        const b = el("button", "btn primary", "保存");
+        b.type = "button";
+        b.onclick = () => doSave(ev.projectId || activeProjectId);
+        box.append(b);
+      }
+      add(box);
+      break;
+    }
     case "stats": {
       // 这次运行花了多久、做了几步、调用了几次模型、有几次重复
       const t = en()
@@ -1301,9 +1314,18 @@ function renderDraftLost(st) {
   box.classList.remove("hidden", "collapsed");
   box.innerHTML = "";
   const head = el("div", "ah");
-  head.append(el("span", "chip2", "草稿"), el("span", "at", st.state === "published-lost" ? "这份已保存的工作簿打不开了" : "这个草稿在 Tableau 那边已经失效"));
+  const broken = st.state === "data-broken";
+  head.append(el("span", "chip2", "草稿"), el("span", "at", st.state === "published-lost" ? "这份已保存的工作簿打不开了" : broken ? "这个草稿和 Tableau 的连接断了" : "这个草稿在 Tableau 那边已经失效"));
   const body = el("div", "ab");
-  body.append(el("div", "lostx", "没保存到 Tableau Public 的草稿，过一阵会被清掉。登录没问题，聊天记录也都在。"));
+  body.append(
+    el(
+      "div",
+      "lostx",
+      broken
+        ? "草稿闲置太久，Tableau 服务器已经把它断开了，右侧看到的只是残留画面，已经存不下来，在 Tableau 里怎么点都救不回来。右上角的 × 不用点。可以按记录在新工作簿里重做（数据用项目文件夹里的副本），重做完说“继续”接着做没完成的部分。登录没问题，聊天记录也都在。"
+        : "没保存到 Tableau Public 的草稿，过一阵会被清掉。登录没问题，聊天记录也都在。",
+    ),
+  );
   const acts = el("div", "acts");
   const run = (fn, doing) => async () => {
     acts.querySelectorAll("button").forEach((b) => (b.disabled = true));
@@ -1336,7 +1358,7 @@ function renderDraftLost(st) {
   box.append(head, body);
 }
 function renderAuth(st) {
-  if (st && (st.state === "draft-lost" || st.state === "published-lost")) return renderDraftLost(st);
+  if (st && (st.state === "draft-lost" || st.state === "published-lost" || st.state === "data-broken")) return renderDraftLost(st);
   const box = $("auth");
   const info = st && AUTH[st.state];
   if (!info) {

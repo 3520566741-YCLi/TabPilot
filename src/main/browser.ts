@@ -473,6 +473,8 @@ export class TableauBrowser {
         // 未保存的 Web 制作草稿在 Tableau 服务器上过期后，重新打开会报“意外错误 / Failed to fetch”
         missing: /(找不到(该|此|这个)?(页面|作品|可视化)|页面不存在|Page Not Found|can'?t find (that|this) (page|viz)|no longer available|已被删除)/i.test(text),
         broken: /(意外错误|Unexpected error|Failed to fetch|something has gone wrong rendering|会话已过期|session (has )?expired|无法(打开|加载)(此|该)?工作簿|could not (open|load) (the |this )?workbook)/i.test(text),
+        // 编辑器还在，但工作表报“工作表不可用 / 此数据连接当前不支持编辑”：服务器那边的草稿会话已经断了
+        dataBroken: /(工作表不可用|此数据连接当前不支持编辑|Sheet (is )?unavailable|connection does not currently support editing)/i.test(text),
         title: document.title,
       };
     })()`;
@@ -483,7 +485,8 @@ export class TableauBrowser {
       return { state: "loading", url, title: "" };
     }
     let state = "other";
-    if (r.cookie) state = "cookie-banner";
+    if (r.editor && r.dataBroken) state = "data-broken";
+    else if (r.cookie) state = "cookie-banner";
     // 过期草稿有两种表现：停在 newWorkbook 页报“意外错误”，或被跳到 viz_load_error.html
     else if (!r.editor && (/\/viz_load_error\.html/i.test(url) || (r.broken && /\/newWorkbook\//i.test(url)))) state = "draft-lost";
     else if ((r.missing || r.broken) && !r.editor && /\/(authoring|viz)\//i.test(url)) state = "published-lost";

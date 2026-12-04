@@ -10,6 +10,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-04
+
+### 新增 / Added
+
+- 草稿还有没保存的改动、闲置 15 分钟时，左侧提醒你保存（Tableau 网页版的草稿闲置太久会被服务器断开）。
+  When a draft with unsaved changes sits idle for 15 minutes, you get a reminder to save (Tableau drops idle web drafts after a while).
+
+### 修复 / Fixed
+
+- 工作表显示“工作表不可用 / 此数据连接当前不支持编辑”时，会说明草稿已经断开、不用点右上角的 ×，并提供“按记录重新做一遍”。
+  When sheets show "Sheet unavailable" or "this data connection does not currently support editing", the app explains that the draft was disconnected, tells you not to bother with the × at the top right, and offers to rebuild from the record.
+
 ## [0.3.3] - 2026-11-30
 
 ### 新增 / Added
@@ -122,7 +134,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Mac（Apple 芯片、英特尔）和 Windows（x64、Arm64）安装包。
   Installers for Mac (Apple silicon, Intel) and Windows (x64, Arm64).
 
-[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.1...v0.3.3
 [0.2.1]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.1.0...v0.2.0

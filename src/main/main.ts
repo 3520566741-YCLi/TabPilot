@@ -227,7 +227,7 @@ function createWindow() {
     const st = await activeBrowser().authState().catch(() => null);
     authBusy = false;
     if (!st) return;
-    if (st.state === "signed-in" || st.state === "authoring") {
+    if (st.state === "signed-in" || st.state === "authoring" || st.state === "data-broken") {
       if (!auth.signedIn || Date.now() - auth.at > 3600_000) {
         auth = { signedIn: true, at: Date.now() };
         saveAuth();
@@ -235,7 +235,7 @@ function createWindow() {
     }
     const expired = auth.signedIn && (st.state === "signed-out" || st.state === "login-page");
     // 草稿失效：告诉界面这个项目可以按记录的步骤重做一遍
-    const draftLost = st.state === "draft-lost" || st.state === "published-lost";
+    const draftLost = st.state === "draft-lost" || st.state === "published-lost" || st.state === "data-broken";
     const pid = projects.activeId;
     const key = st.state + "|" + st.url.split("#")[0] + "|" + expired + "|" + pid;
     if (key !== lastAuth) {
@@ -243,6 +243,33 @@ function createWindow() {
       send("tableau:state", { ...st, expired, draftLost, projectId: pid, recipeSteps: draftLost ? loadRecipe(pid).length : 0 });
     }
   }, 2000);
+
+  // 草稿闲置提醒：Tableau 网页版没保存的草稿闲置太久，服务器会把会话关掉，
+  // 之后工作表显示“工作表不可用 / 此数据连接当前不支持编辑”，已做的内容就存不下来了。
+  // 闲置到一定时间先提醒保存（每段闲置只提醒一次）
+  const idleMin = Math.max(1, Number((!app.isPackaged && process.env.TABPILOT_IDLE_MIN) || 15));
+  const idleWarned = new Set<string>();
+  setInterval(() => {
+    if (!win || win.isDestroyed()) return;
+    const idle = projects.idleUnsaved(idleMin * 60_000);
+    const ids = new Set(idle.map((p) => p.id));
+    for (const id of [...idleWarned]) if (!ids.has(id)) idleWarned.delete(id);
+    for (const p of idle) {
+      if (idleWarned.has(p.id)) continue;
+      idleWarned.add(p.id);
+      const busy = agents.get(p.id)?.running;
+      emitFor(p.id, {
+        type: "notice",
+        save: !busy,
+        text: L(
+          `这个草稿已经 ${Math.round(p.idle / 60_000)} 分钟没动了，还有没保存的改动。Tableau 网页版的草稿闲置太久会被服务器断开，断开后工作表会显示“工作表不可用”，已做的内容就存不下来了。要留着的话现在保存。` +
+            (busy ? "（左侧还有任务在等你回答，先回答或停止它，再保存。）" : ""),
+          `This draft has been idle for ${Math.round(p.idle / 60_000)} minutes with unsaved changes. Tableau drops idle web drafts after a while; then sheets show "Sheet unavailable" and the work can no longer be saved. Save now to keep it.` +
+            (busy ? " (A task on the left is waiting for your answer; answer or stop it first, then save.)" : ""),
+        ),
+      });
+    }
+  }, 30_000);
 
   // 启动后检查电脑上有没有旧版本副本，有的话请左侧显示确认卡
   win.webContents.once("did-finish-load", () => {
@@ -305,6 +332,7 @@ function keepLoginCookies(ses: Electron.Session) {
 
 // 记录到某个项目的聊天记录，并推给左侧（带上项目 id，左侧只显示当前项目的）
 function emitFor(projectId: string, ev: AgentEvent) {
+  if (ev.type === "tool" || ev.type === "tool_result") projects.touch(projectId);
   appendChat(projectId, ev);
   send("agent:event", { ...ev, projectId } as unknown as AgentEvent);
 }

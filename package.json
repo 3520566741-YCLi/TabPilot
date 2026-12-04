@@ -1,7 +1,7 @@
 {
   "name": "tableau-ai",
   "productName": "TabPilot",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "用中文操作 Tableau Public 网页版的桌面助手",
   "license": "MIT",
   "main": "dist/main/main.js",

@@ -26,6 +26,7 @@ export type AgentEvent =
   | { type: "usage"; model: string; input: number; output: number; cacheRead: number }
   | { type: "paused"; reason: "stall" | "total"; text: string } // 步数预算用完或连续没进展，暂停（可以“继续”）
   | { type: "stats"; steps: number; seconds: number; modelSeconds: number; modelCalls: number; toolSeconds: number; waitSeconds: number; repeats: number; noEffect: number; tokensIn: number; tokensOut: number; cacheHit: number }
+  | { type: "notice"; text: string; save?: boolean } // 提醒（例如草稿闲置太久快要断开），save：带一个“保存”按钮
   | { type: "error"; text: string }
   | { type: "done"; stopped?: boolean };
 

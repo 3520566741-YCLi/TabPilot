@@ -78,6 +78,26 @@ export class ProjectManager {
   private order: string[] = []; // 打开着的项目（标签顺序）
   activeId = "";
   home = true;
+  private lastActive = new Map<string, number>(); // 每个项目最后一次有人（或助手）操作右侧页面的时间
+
+  touch(id: string) {
+    this.lastActive.set(id, Date.now());
+  }
+
+  // 打开着、停在 Web 制作草稿里、有没保存的改动，而且闲置超过 ms 的项目
+  idleUnsaved(ms: number): { id: string; name: string; idle: number }[] {
+    const now = Date.now();
+    const out: { id: string; name: string; idle: number }[] = [];
+    for (const [id, l] of this.live) {
+      const info = this.library.get(id);
+      if (!info || info.steps <= info.savedSteps) continue;
+      if (!/\/(newWorkbook|authoring)\//i.test(l.view.webContents.getURL())) continue;
+      const idle = now - (this.lastActive.get(id) ?? now);
+      if (!this.lastActive.has(id)) this.lastActive.set(id, now);
+      if (idle >= ms) out.push({ id, name: info.name, idle });
+    }
+    return out;
+  }
   bounds = { x: 0, y: 0, width: 800, height: 600 };
   hidden = false;
   // 没有打开任何项目时，工具层用这个空白页兜底（不显示）
@@ -190,6 +210,13 @@ export class ProjectManager {
       if (!/^(https:|about:blank|about:srcdoc|data:|blob:)/i.test(e.url)) e.preventDefault();
     });
     const live: Live = { info, view, browser: new TableauBrowser(wc) };
+    // 在右侧页面里点、按键都算“在用”（鼠标移动不算）
+    wc.on("before-input-event", (_e, input) => {
+      if (input.type === "keyDown") this.touch(info.id);
+    });
+    wc.on("input-event", (_e, input) => {
+      if (input.type === "mouseDown" || input.type === "mouseWheel") this.touch(info.id);
+    });
     const update = () => {
       const url = wc.getURL();
       if (!url || url === "about:blank") return;
