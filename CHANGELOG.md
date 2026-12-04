@@ -10,6 +10,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-05
+
+### 改进 / Changed
+
+- 去掉所有自动停止：不再有步数上限、“没有进展就暂停”和重复动作拦截。任务会一直做到完成，只有你点停止才停，中途不用点“继续”。
+  No more automatic stops: no step limit, no pause on "no progress", no blocking of repeated actions. A task runs until it's done and only stops when you press Stop; no need to press "Continue" along the way.
+- 单次回复的长度上限提到服务商允许的最大值；回复被截断时自动接着写。
+  The per-reply length limit is raised to the maximum the provider allows, and a cut-off reply is continued automatically.
+- 网络中断或服务繁忙时一直自动重试，直到恢复。
+  Network drops and busy servers are retried until they recover.
+
+### 修复 / Fixed
+
+- 不再出现“回复超出长度上限，已停止”。
+  "The reply hit its length limit. Stopped." no longer appears.
+
 ## [0.3.4] - 2026-12-04
 
 ### 新增 / Added
@@ -134,7 +150,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Mac（Apple 芯片、英特尔）和 Windows（x64、Arm64）安装包。
   Installers for Mac (Apple silicon, Intel) and Windows (x64, Arm64).
 
-[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.1...v0.3.3
 [0.2.1]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.0...v0.2.1

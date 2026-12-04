@@ -364,7 +364,7 @@ export class ToolHost {
   onDataUploaded: ((file: string) => void) | null = null; // 上传成功后把数据文件复制一份到项目文件夹
   // 用户点了“保存”并同意过发布说明：这一轮里点“发布/保存”不再弹确认（删除类操作仍要确认）
   saveApproved = false;
-  // 原地打转检测：连续很多步都只是截图/点击/按键，却没有任何一步建图操作成功，就让助手停下来说明卡在哪
+  // 原地打转检测：连续很多步都只是截图/点击/按键、没有建图进展时，提醒助手换方法（只提醒，不停）
   idleSteps = 0;
   // 执行统计（每次运行清零）：真正的进展次数、各工具耗时、等待、重复动作
   progress = 0;
@@ -474,23 +474,18 @@ export class ToolHost {
         isError: true,
       };
     }
-    if (LOW_LEVEL.has(name) && this.idleSteps >= IDLE_LIMIT) {
-      return {
-        text: `已经连续 ${IDLE_LIMIT} 步只是在点击、截图、按键，没有任何建图操作成功，说明当前方法行不通。现在停止操作，用两三句话告诉用户：卡在哪一步、看到了什么、建议用户怎么做（例如手动完成这一步，或换一种做法）。`,
-        isError: true,
-      };
-    }
+    // 只提醒、不拦：连续很多步低层操作没有建图进展时，在结果后面提醒换方法
+    const idleHint =
+      LOW_LEVEL.has(name) && this.idleSteps >= IDLE_LIMIT && this.idleSteps % 15 === 0
+        ? `\n提示：已经连续 ${this.idleSteps} 步只是点击、截图、按键，没有建图进展。想想是不是方法不对，换一种做法（例如改用 add_to_shelf、dashboard_layout 这类专门的工具，或先 read_page 找准元素）。`
+        : "";
     // 会改界面的低层动作：动作前后各拍一次页面快照，核对到底有没有生效
     const verify = VERIFY_ACTIONS.has(name);
     const before = verify ? await this.ops.signature() : null;
     const repeatKey = verify && before ? name + JSON.stringify(input) + before.textHash + before.zones.join("|") + before.dialogs.join("|") : "";
-    if (repeatKey && (this.tried.get(repeatKey) ?? 0) >= 2) {
-      this.stats.repeats++;
-      return {
-        text: "同一个动作在同样的页面状态下已经试了 2 次都没有效果，不要再重复。换一种方法（例如：拖动不生效就改用布局面板里的位置/大小输入框，输入后按 Tab 提交再核对；菜单点不开就用 read_page 找准元素），备选方法也不行就停下来告诉用户卡在哪一步。",
-        isError: true,
-      };
-    }
+    // 同一个动作在同样的页面状态下已经试过两次都没效果：照样执行，只在结果里提醒换方法
+    const repeated = !!repeatKey && (this.tried.get(repeatKey) ?? 0) >= 2;
+    if (repeated) this.stats.repeats++;
     const t0 = Date.now();
     const r = await this.run(name, input, opts);
     const ms = Date.now() - t0;
@@ -513,6 +508,9 @@ export class ToolHost {
         this.tried.set(repeatKey, (this.tried.get(repeatKey) ?? 0) + 1);
       } else if (after && before && after.zones.join("|") !== before.zones.join("|")) this.progress++;
     }
+    if (repeated && !r.isError)
+      r.text += "\n提示：这个动作在同样的页面状态下已经试过好几次都没效果。如果这次还是没变化，换一种方法（例如拖动不生效就用布局面板里的位置/大小输入框；菜单点不开就先 read_page 找准元素）。";
+    if (idleHint) r.text += idleHint;
     if (LOW_LEVEL.has(name)) this.idleSteps++;
     else if (!r.isError && (RECIPE_TOOLS.has(name) || PROGRESS_TOOLS.has(name))) {
       this.idleSteps = 0;

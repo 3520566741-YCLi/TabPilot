@@ -99,11 +99,11 @@ function stripImages(v: unknown): unknown {
   return v;
 }
 
-// 步数预算：一次运行分成若干段，每段 SEGMENT_STEPS 步；整次运行最多 TOTAL_STEPS 步。
-// 每段结束时看有没有实际进展：有就让模型记一次进度（checkpoint）再继续；没有就停下来说明卡点。
-// 用完总预算也停下来，进度存在项目里，用户说“继续”时从这里接着做。（测试时可用环境变量调小）
+// 分段记进度：每 SEGMENT_STEPS 步让模型记一次进度（checkpoint），进度存在项目里，中途停了说“继续”能接着做。
+// 不设步数上限，也不因为“没进展”自动停：没进展时只提醒模型换方法，停不停由用户决定（左侧随时可以点停止）。
+// 测试时可用环境变量设一个总步数上限
 const SEGMENT_STEPS = Number(process.env.TABPILOT_SEGMENT_STEPS) || 40;
-const TOTAL_STEPS = Number(process.env.TABPILOT_TOTAL_STEPS) || 200;
+const TOTAL_STEPS = Number(process.env.TABPILOT_TOTAL_STEPS) || Infinity;
 
 type BudgetVerdict = "go" | "checkpoint" | "stall" | "total";
 function makeBudget(o: AgentOptions) {
@@ -111,13 +111,14 @@ function makeBudget(o: AgentOptions) {
   return (step: number): BudgetVerdict => {
     if (step >= TOTAL_STEPS) return "total";
     if (step > 0 && step % SEGMENT_STEPS === 0) {
-      if (o.tools.progress <= lastProgress) return "stall";
+      if (o.tools.progress <= lastProgress) return "stall"; // 只提醒，不停
       lastProgress = o.tools.progress;
       return "checkpoint";
     }
     return "go";
   };
 }
+const STALL_NOTE = "【阶段检查】这一段没有实际进展。先调用 checkpoint 记下已完成、待办和卡点；然后换一种做法继续（例如改用别的工具、先 read_page 找准元素、换个入口），不要重复刚才没生效的动作。";
 const CHECKPOINT_NOTE = "【阶段检查】这一段步数用完了。先调用 checkpoint 记下：已完成并核对过的子任务、待办、当前卡点；然后接着做待办里的下一项。不要重做已完成的部分。";
 function pausedEvent(o: AgentOptions, reason: "stall" | "total") {
   o.emit({
@@ -129,6 +130,21 @@ function pausedEvent(o: AgentOptions, reason: "stall" | "total") {
         : L(`这次运行已用完 ${TOTAL_STEPS} 步的预算，先停在这里。进度已记下，说“继续”会从这里接着做。`, `This run used its ${TOTAL_STEPS}-step budget and paused here. Progress is saved; say "continue" to pick up from here.`),
   });
 }
+
+// 单次回复的输出上限：先按很大的值请求（推理模型的思考也算在里面），
+// 服务商说超出它允许的范围时，按报错里给的最大值（没给就减半）重试，并记住这个模型的上限
+const OUT_START = 131072;
+const outLimit = new Map<string, number>();
+function lowerOutLimit(key: string, cur: number, body: string): number | null {
+  if (!/max_tokens|max_completion_tokens|max_output|output tokens|maximum.*tokens|tokens.*(range|exceed|maximum|limit)/i.test(body)) return null;
+  const nums = (body.match(/\d{3,7}/g) ?? []).map(Number).filter((n) => n >= 1024 && n < cur);
+  const next = nums.length ? Math.max(...nums) : Math.floor(cur / 2);
+  if (next < 1024 || next >= cur) return null;
+  outLimit.set(key, next);
+  return next;
+}
+const CONTINUE_NOTE = "（上一条回复太长，被接口截断了。不要重复已经写过的内容，少写分析，直接接着做：调用下一步要用的工具。）";
+const MAX_AUTO_CONTINUE = Infinity; // 被截断就一直自动接着写，不停、不用用户点
 
 export class Agent {
   running = false;
@@ -290,15 +306,17 @@ class ClaudeAdapter implements ProviderAdapter {
     this.messages.push({ role: "user", content });
     const tools: Anthropic.Beta.BetaTool[] = TOOL_DEFS.map((t) => ({ ...t, strict: true }));
     const budget = makeBudget(this.o);
+    let cutoffs = 0; // 连续被接口截断的次数
     for (let step = 0; ; step++) {
       if (this.isStopped()) return;
       const v = budget(step);
-      if (v === "stall" || v === "total") return pausedEvent(this.o, v);
-      if (v === "checkpoint") {
+      if (v === "total") return pausedEvent(this.o, v);
+      if (v === "checkpoint" || v === "stall") {
+        const note = v === "stall" ? STALL_NOTE : CHECKPOINT_NOTE;
         // 上一条通常是装工具结果的 user 消息：把提醒并进去，避免连续两条 user
         const last = this.messages[this.messages.length - 1];
-        if (last && last.role === "user" && Array.isArray(last.content)) (last.content as Anthropic.Beta.BetaContentBlockParam[]).push({ type: "text", text: CHECKPOINT_NOTE });
-        else this.messages.push({ role: "user", content: [{ type: "text", text: CHECKPOINT_NOTE }] });
+        if (last && last.role === "user" && Array.isArray(last.content)) (last.content as Anthropic.Beta.BetaContentBlockParam[]).push({ type: "text", text: note });
+        else this.messages.push({ role: "user", content: [{ type: "text", text: note }] });
       }
       const tModel = Date.now();
       const stream = this.client.beta.messages.stream(
@@ -350,18 +368,26 @@ class ClaudeAdapter implements ProviderAdapter {
         this.o.emit({ type: "error", text: L("模型拒绝了这项请求", "The model declined this request") + (message.stop_details?.explanation ? ": " + message.stop_details.explanation : ".") });
         return;
       }
+      // 回复被截断：不停下，丢掉这条不完整的回复（工具参数可能不全），提醒模型简短些接着做
+      if (message.stop_reason === "max_tokens") {
+        if (++cutoffs > MAX_AUTO_CONTINUE) {
+          this.o.emit({ type: "error", text: L(`模型连续 ${MAX_AUTO_CONTINUE} 次回复都太长被接口截断，先停在这里。说“继续”会接着做。`, `The model's reply was cut off by the API ${MAX_AUTO_CONTINUE} times in a row, so TabPilot stopped here. Say "continue" to go on.`) });
+          return;
+        }
+        const last = this.messages[this.messages.length - 1];
+        if (last && last.role === "user" && Array.isArray(last.content)) (last.content as Anthropic.Beta.BetaContentBlockParam[]).push({ type: "text", text: CONTINUE_NOTE });
+        else this.messages.push({ role: "user", content: [{ type: "text", text: CONTINUE_NOTE }] });
+        continue;
+      }
+      cutoffs = 0;
       this.messages.push({ role: "assistant", content: message.content });
       if (message.stop_reason === "pause_turn") continue;
       const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
       if (toolUses.length === 0) return;
-      if (message.stop_reason === "max_tokens") {
-        this.o.emit({ type: "error", text: L("回复超出长度上限，已停止。", "The reply hit its length limit. Stopped.") });
-        // 仍需为每个 tool_use 补上结果，保证历史合法
-      }
 
       const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
       for (const tu of toolUses) {
-        if (this.isStopped() || message.stop_reason === "max_tokens") {
+        if (this.isStopped()) {
           results.push({ type: "tool_result", tool_use_id: tu.id, content: "已被用户停止，未执行。", is_error: true });
           continue;
         }
@@ -374,7 +400,7 @@ class ClaudeAdapter implements ProviderAdapter {
       const extra: Anthropic.Beta.BetaTextBlockParam[] = steer.length ? [{ type: "text", text: steerNote(steer) }] : [];
       this.messages.push({ role: "user", content: [...results, ...extra] });
       trimOldScreenshots(this.messages);
-      if (this.isStopped() || message.stop_reason === "max_tokens") return;
+      if (this.isStopped()) return;
     }
   }
 }
@@ -467,14 +493,15 @@ class OpenAICompatAdapter implements ProviderAdapter {
       function: { name: t.name, description: t.description, parameters: t.input_schema },
     }));
     const budget = makeBudget(this.o);
+    let cutoffs = 0; // 连续被接口截断的次数
     for (let step = 0; ; step++) {
       if (this.isStopped()) return;
       const v = budget(step);
-      if (v === "stall" || v === "total") return pausedEvent(this.o, v);
-      if (v === "checkpoint") this.messages.push({ role: "user", content: CHECKPOINT_NOTE });
+      if (v === "total") return pausedEvent(this.o, v);
+      if (v === "checkpoint" || v === "stall") this.messages.push({ role: "user", content: v === "stall" ? STALL_NOTE : CHECKPOINT_NOTE });
       trimHistory(this.messages);
       const tModel = Date.now();
-      // 网络抖动（连接中断、5xx）自动重试两次，间隔 2 秒、5 秒；用户停止或 Key 错误不重试
+      // 网络抖动、服务繁忙（连接中断、5xx、429）一直自动重试；用户停止或 Key 错误、余额不足不重试
       let res: { msg: DSMessage; finish: string } | null = null;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -482,14 +509,26 @@ class OpenAICompatAdapter implements ProviderAdapter {
           break;
         } catch (e) {
           const m = e instanceof Error ? e.message : String(e);
-          if (signal.aborted || attempt >= 2 || !/(连接中断|网络连接失败|connection dropped|Can't connect|服务暂时|5\d\d)/i.test(m)) throw e;
+          if (signal.aborted || !/(连接中断|网络连接失败|connection dropped|Can't connect|服务暂时|5\d\d|429)/i.test(m)) throw e;
           this.o.emit({ type: "status", text: L("网络中断，正在重试…", "Connection dropped, retrying…") });
-          await new Promise((r) => setTimeout(r, attempt === 0 ? 2000 : 5000));
+          // 一直重试直到恢复（用户点停止才停）：2、5、10 秒，之后每 30 秒一次
+          await new Promise((r) => setTimeout(r, [2000, 5000, 10000][attempt] ?? 30000));
         }
       }
       const { msg, finish } = res!;
       this.o.tools.stats.modelMs += Date.now() - tModel;
       this.o.tools.stats.modelCalls++;
+      // 回复被接口截断：不停下，自动接着写。截断的工具调用参数不完整，丢掉不执行
+      if (finish === "length") {
+        if (++cutoffs > MAX_AUTO_CONTINUE) {
+          this.o.emit({ type: "error", text: L(`模型连续 ${MAX_AUTO_CONTINUE} 次回复都太长被接口截断，先停在这里。说“继续”会接着做。`, `The model's reply was cut off by the API ${MAX_AUTO_CONTINUE} times in a row, so TabPilot stopped here. Say "continue" to go on.`) });
+          return;
+        }
+        if (msg.content) this.messages.push({ role: "assistant", content: msg.content });
+        this.messages.push({ role: "user", content: CONTINUE_NOTE });
+        continue;
+      }
+      cutoffs = 0;
       const calls: DSCall[] = msg.tool_calls ?? [];
       // 官方规则：发生过工具调用的推理模型，同一轮内需回传 reasoning_content
       this.messages.push({
@@ -498,13 +537,9 @@ class OpenAICompatAdapter implements ProviderAdapter {
         tool_calls: calls.length ? calls : undefined,
         reasoning_content: calls.length && msg.reasoning_content ? msg.reasoning_content : undefined,
       });
-      if (!calls.length) {
-        if (finish === "length") this.o.emit({ type: "error", text: L("回复超出长度上限，已停止。", "The reply hit its length limit. Stopped.") });
-        return;
-      }
-      const truncated = finish === "length";
+      if (!calls.length) return;
+      const truncated = false;
       const pendingImages: string[] = [];
-      if (truncated) this.o.emit({ type: "error", text: L("回复超出长度上限，未执行操作，已停止。", "The reply hit its length limit; nothing was run. Stopped.") });
       for (const c of calls) {
         if (truncated || this.isStopped()) {
           this.messages.push({ role: "tool", tool_call_id: c.id, content: truncated ? "输出被截断，未执行。" : "已被用户停止，未执行。" });
@@ -543,7 +578,7 @@ class OpenAICompatAdapter implements ProviderAdapter {
       res = await fetch(`${this.baseURL}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${this.key}` },
-        body: JSON.stringify({ model: this.model, messages: this.messages, tools, max_tokens: 8192, stream: true, stream_options: { include_usage: true } }),
+        body: JSON.stringify({ model: this.model, messages: this.messages, tools, max_tokens: outLimit.get(this.baseURL + "|" + this.model) ?? OUT_START, stream: true, stream_options: { include_usage: true } }),
         signal,
       });
     } catch (e) {
@@ -552,6 +587,10 @@ class OpenAICompatAdapter implements ProviderAdapter {
     }
     if (!res.ok) {
       const body = await res.text().catch(() => "");
+      if (res.status === 400) {
+        const key = this.baseURL + "|" + this.model;
+        if (lowerOutLimit(key, outLimit.get(key) ?? OUT_START, body)) return this.streamOnce(tools, signal);
+      }
       throw new Error(
         res.status === 401 || res.status === 403
           ? L(`${this.label} 的 API Key 无效，请到设置中重新填写。`, `The ${this.label} API key is invalid. Enter it again in Settings.`)
@@ -673,7 +712,7 @@ interface DSMessage {
 // 只在轮次开始时做一次，同一轮里前缀保持不变，服务商的上下文缓存能继续命中。
 function compactOldTurns(messages: OAMessage[]) {
   for (const m of messages) {
-    if (m.role === "tool" && typeof m.content === "string" && m.content.length > 160) m.content = m.content.slice(0, 160) + "…";
+    if (m.role === "tool" && typeof m.content === "string" && m.content.length > 600) m.content = m.content.slice(0, 600) + "…";
     if (m.role === "user" && Array.isArray(m.content)) {
       const parts = (m.content as OAPart[]).filter((p) => p.type !== "image_url");
       m.content = parts.length ? parts : "[截图已省略]";
@@ -688,7 +727,7 @@ function trimHistory(messages: OAMessage[]) {
     const m = messages[i];
     m.content = (m.content as OAPart[]).map((p) => (p.type === "image_url" ? { type: "text", text: "[较早的截图已省略]" } : p)) as OAPart[];
   }
-  const LIMIT = 120000; // 字符数粗估，约对应 64K token 窗口的安全边界
+  const LIMIT = 300000; // 字符数粗估（约 100K token），超过才省略较早的工具结果；主流模型的上下文窗口都在 128K token 以上
   const len = (c: OAMessage["content"]) => (typeof c === "string" ? c.length : Array.isArray(c) ? c.reduce((n, p) => n + (p.type === "text" ? p.text.length : 1000), 0) : 0);
   let total = 0;
   for (const m of messages) total += len(m.content) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
