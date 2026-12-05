@@ -1,7 +1,7 @@
 // 右侧 Tableau 页面的控制层：通过 CDP 发送真实的鼠标/键盘事件、截图，并在各个 frame 里读取页面结构
 import { nativeImage, WebContents, WebFrameMain } from "electron";
 import fs from "fs";
-import { CMD_MODIFIER_BIT } from "./platform";
+import { CMD_MODIFIER_BIT, isMac } from "./platform";
 import path from "path";
 
 export interface UiElement {
@@ -266,7 +266,17 @@ export class TableauBrowser {
     this.focusPage();
     const base = { modifiers, key: def.key, code: def.code, windowsVirtualKeyCode: def.keyCode, nativeVirtualKeyCode: def.keyCode };
     const text = modifiers & ~8 ? undefined : def.text;
-    await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text, unmodifiedText: text });
+    // macOS：带 ⌘ 的合成按键如果没有字符，页面没处理时会被当成菜单快捷键，匹配到菜单里第一个没有快捷键的项（“关于 TabPilot”），
+    // 所以会莫名弹出“关于”窗口。带上字符，并把常用编辑键直接交给浏览器执行（全选、复制、剪切、粘贴、撤销、重做）
+    let commands: string[] | undefined;
+    let unmodified = text;
+    if (isMac && modifiers & 4) {
+      const ch = (def.text ?? (keyName.length === 1 ? keyName : "")).toLowerCase();
+      unmodified = ch || undefined;
+      const edit: Record<string, string> = { a: "selectAll", c: "copy", x: "cut", v: "paste", z: modifiers & 8 ? "redo" : "undo" };
+      if (edit[ch]) commands = [edit[ch]];
+    }
+    await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text, unmodifiedText: unmodified, ...(commands ? { commands } : {}) });
     await sleep(20);
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...base });
   }

@@ -15,7 +15,9 @@ export function appMenuTemplate(): Electron.MenuItemConstructorOptions[] {
     return [
       {
         label: "TabPilot",
-        submenu: [{ role: "about", label: L("关于 TabPilot", "About TabPilot") }, { type: "separator" }, { role: "hide", label: L("隐藏 TabPilot", "Hide TabPilot") }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit", label: L("退出 TabPilot", "Quit TabPilot") }],
+        // 第一项是一个看不见、什么都不做的占位：页面没处理的合成 ⌘ 按键会被 macOS 当成菜单快捷键，落到第一个没有快捷键的菜单项上，
+        // 原来落到“关于 TabPilot”，导致“关于”窗口自己弹出来
+        submenu: [{ label: "TabPilot", visible: false, click: () => {} }, { role: "about", label: L("关于 TabPilot", "About TabPilot") }, { type: "separator" }, { role: "hide", label: L("隐藏 TabPilot", "Hide TabPilot") }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit", label: L("退出 TabPilot", "Quit TabPilot") }],
       },
       { role: "editMenu" },
       view,

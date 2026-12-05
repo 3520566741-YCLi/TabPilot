@@ -10,6 +10,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-05
+
+### 修复 / Fixed
+
+- 助手按 ⌘A、⌘C 这类组合键时，“关于 TabPilot”窗口会自己弹出来，盖在 Tableau 上。
+  The "About TabPilot" window no longer pops up over Tableau when the assistant presses shortcuts such as ⌘A or ⌘C.
+
 ## [0.3.5] - 2026-12-05
 
 ### 改进 / Changed
@@ -150,7 +157,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Mac（Apple 芯片、英特尔）和 Windows（x64、Arm64）安装包。
   Installers for Mac (Apple silicon, Intel) and Windows (x64, Arm64).
 
-[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/3520566741-YCLi/TabPilot/compare/v0.2.1...v0.3.3
